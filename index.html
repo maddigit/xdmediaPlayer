@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Turntable Viewer (WebGL + WASM Decode)</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { width: 100vw; height: 100vh; overflow: hidden; background: #f5f5f5; }
+    #canvas { width: 100%; height: 100%; display: block; background: #eaeaea; }
+
+    .ctrl-panel {
+      position: fixed; top: 16px; left: 16px;
+      background: rgba(0,0,0,0.72); color: #fff;
+      padding: 14px 14px 12px; border-radius: 10px;
+      font-size: 13px; min-width: 340px;
+      backdrop-filter: blur(6px);
+    }
+    .ctrl-panel h4 { margin-bottom: 10px; font-size: 15px; }
+    .ctrl-group { margin: 8px 0; }
+    .muted { opacity: 0.85; }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 6px; }
+    .row label { width: 62px; opacity: 0.92; }
+    .row .val { width: 92px; text-align: right; opacity: 0.92; font-variant-numeric: tabular-nums; }
+    .slider { width: 100%; }
+    select { width: 100%; padding: 4px 6px; border-radius: 8px; }
+    input[type="file"] { width: 100%; margin-top: 6px; }
+
+    #status { margin-top: 8px; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.10); line-height: 1.35; white-space: pre-wrap; }
+    #status.ok { background: rgba(46, 204, 113, 0.18); }
+    #status.err { background: rgba(231, 76, 60, 0.18); }
+
+    .tips { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); color: #666; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <video id="video" playsinline muted style="display:none"></video>
+
+  <div class="ctrl-panel">
+    <h4>多角度查看（WebGL + WASM）</h4>
+    <div class="ctrl-group">
+      1) 上传 MP4（每帧=一个视角）
+      <div class="muted">默认：72×37（5°步进）。建议编码时确保<strong>不丢帧</strong>（总帧数=2664）。</div>
+      <input type="file" id="fileInput" accept="video/mp4" />
+      <div class="row" style="margin-top:8px;">
+        <button id="loadSample" style="flex:1; padding:6px 10px; border-radius:10px; border:0; cursor:pointer;">加载示例（output_h265_anim_source.mp4）</button>
+      </div>
+      <div id="status" class="muted" role="status" aria-live="polite">状态：等待选择文件…</div>
+    </div>
+
+    <div class="ctrl-group">
+      2) 视角（h/v）
+      <div class="row">
+        <label>水平 h</label>
+        <input class="slider" type="range" id="hSlider" min="0" max="71" value="0" />
+        <div class="val" id="hVal">0°</div>
+      </div>
+      <div class="row">
+        <label>垂直 v</label>
+        <input class="slider" type="range" id="vSlider" min="0" max="36" value="18" />
+        <div class="val" id="vVal">90°</div>
+      </div>
+      <div class="row">
+        <label>反转</label>
+        <div style="flex:1; display:flex; gap:12px; align-items:center;">
+          <label style="width:auto; display:flex; gap:6px; align-items:center;">
+            <input type="checkbox" id="invertH" /> H
+          </label>
+          <label style="width:auto; display:flex; gap:6px; align-items:center;">
+            <input type="checkbox" id="invertV" /> V
+          </label>
+        </div>
+        <div class="val"></div>
+      </div>
+      <div class="row">
+        <label>顺序</label>
+        <select id="orderMode">
+          <option value="VH_none">先V后H（默认）</option>
+          <option value="HV_none">先H后V</option>
+          <option value="VH_row">先V后H（蛇形H）</option>
+          <option value="HV_col">先H后V（蛇形V）</option>
+        </select>
+        <div class="val"></div>
+      </div>
+      <div class="row">
+        <label>解码</label>
+        <select id="decodeMode">
+          <option value="auto">自动（优先浏览器）</option>
+          <option value="native">浏览器解码</option>
+          <option value="wasm">WASM（FFmpeg.wasm）</option>
+        </select>
+        <div class="val"></div>
+      </div>
+    </div>
+
+    <div class="ctrl-group">
+      3) 交互（WebGL 加速变换）
+      <div class="muted">• 左键拖拽：切换视角（拖动中低清预览，松手高清）</div>
+      <div class="muted">• 右键拖拽：平移</div>
+      <div class="muted">• 滚轮：缩放（0.3~3）</div>
+      <div class="muted">• R：旋转 15°（纯 WebGL，不卡）</div>
+      <div class="muted">• Space：重置</div>
+      <div class="row" style="margin-top:10px;">
+        <button id="playH" style="flex:1; padding:8px 10px; border-radius:10px; border:0; cursor:pointer;">▶ 水平旋转</button>
+        <select id="playSpeed" style="width:140px;">
+          <option value="0.25" selected>0.25x（1/4）</option>
+          <option value="0.5">0.5x（1/2）</option>
+          <option value="1">1x（慢）</option>
+          <option value="2">2x（默认）</option>
+          <option value="4">4x（快）</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="playHV" style="flex:1; padding:8px 10px; border-radius:10px; border:0; cursor:pointer;">▶ 水平一圈 + 垂直90→180→90</button>
+        <div class="val"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tips">WebGL2 渲染（旋转/缩放/平移顺滑）| WASM 解码仅用于切角度</div>
+
+  <script>
+    const BUILD = '2025-12-15-webgl-wasm-1';
+
+    const canvas = document.getElementById('canvas');
+    const video = document.getElementById('video');
+    const statusEl = document.getElementById('status');
+
+    const fileInput = document.getElementById('fileInput');
+    const loadSampleBtn = document.getElementById('loadSample');
+    const hSlider = document.getElementById('hSlider');
+    const vSlider = document.getElementById('vSlider');
+    const hVal = document.getElementById('hVal');
+    const vVal = document.getElementById('vVal');
+    const invertHEl = document.getElementById('invertH');
+    const invertVEl = document.getElementById('invertV');
+    const orderModeEl = document.getElementById('orderMode');
+    const decodeModeEl = document.getElementById('decodeMode');
+    const playHBtn = document.getElementById('playH');
+    const playHVBtn = document.getElementById('playHV');
+    const playSpeedEl = document.getElementById('playSpeed');
+
+    function setStatus(text, kind = '') {
+      statusEl.classList.remove('ok', 'err');
+      if (kind) statusEl.classList.add(kind);
+      statusEl.textContent = `状态：${text}`;
+    }
+    function setError(text) {
+      statusEl.classList.remove('ok');
+      statusEl.classList.add('err');
+      statusEl.textContent = `状态：${text}`;
+    }
+
+    function storageAccessible() {
+      try {
+        const k = '__storage_test__';
+        localStorage.setItem(k, '1');
+        localStorage.removeItem(k);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function envInfo() {
+      const hevc1 = 'video/mp4; codecs="hev1.1.6.L93.B0"';
+      const hvc1 = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+      const mediaSourceOk = typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function';
+      const canHev1 = mediaSourceOk ? MediaSource.isTypeSupported(hevc1) : 'n/a';
+      const canHvc1 = mediaSourceOk ? MediaSource.isTypeSupported(hvc1) : 'n/a';
+      const sab = typeof SharedArrayBuffer !== 'undefined';
+      const coi = typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : 'n/a';
+      return `build=${BUILD}\nHEVC(hev1)=${canHev1} HEVC(hvc1)=${canHvc1}\nSharedArrayBuffer=${sab} crossOriginIsolated=${coi}\nstorageAccessible=${storageAccessible()}`;
+    }
+
+    // -----------------------------
+    // WebGL2 Renderer
+    // -----------------------------
+    function createWebGLRenderer(canvasEl) {
+      const gl = canvasEl.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: false });
+      if (!gl) return null;
+
+      const vsSrc = `#version 300 es
+      precision highp float;
+      layout(location=0) in vec2 a_pos; // model px
+      layout(location=1) in vec2 a_uv;
+      uniform vec2 u_view;   // viewport px (css pixels)
+      uniform mat3 u_m;      // model(px) -> screen(px)
+      out vec2 v_uv;
+      void main() {
+        vec3 sp = u_m * vec3(a_pos, 1.0);
+        // screen(px) -> clip
+        float x = (sp.x / (u_view.x * 0.5)) - 1.0;
+        float y = 1.0 - (sp.y / (u_view.y * 0.5));
+        gl_Position = vec4(x, y, 0.0, 1.0);
+        v_uv = a_uv;
+      }`;
+
+      const fsSrc = `#version 300 es
+      precision highp float;
+      in vec2 v_uv;
+      uniform sampler2D u_tex;
+      out vec4 outColor;
+      void main() {
+        outColor = texture(u_tex, v_uv);
+      }`;
+
+      function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          const log = gl.getShaderInfoLog(s) || 'shader compile failed';
+          gl.deleteShader(s);
+          throw new Error(log);
+        }
+        return s;
+      }
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) || 'program link failed');
+      }
+
+      const uView = gl.getUniformLocation(prog, 'u_view');
+      const uM = gl.getUniformLocation(prog, 'u_m');
+      const uTex = gl.getUniformLocation(prog, 'u_tex');
+
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      let imgW = 0, imgH = 0;
+      let hasFrame = false;
+
+      function resize() {
+        const dpr = window.devicePixelRatio || 1;
+        canvasEl.width = Math.floor(window.innerWidth * dpr);
+        canvasEl.height = Math.floor(window.innerHeight * dpr);
+        gl.viewport(0, 0, canvasEl.width, canvasEl.height);
+      }
+
+      function setFrameRGBA(w, h, rgbaBytes) {
+        imgW = w; imgH = h;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        // Use standard UVs (v=0 at bottom). Flip source rows on upload so image appears upright.
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+        hasFrame = true;
+      }
+
+      function setFrameFromVideo(videoEl) {
+        const w = videoEl.videoWidth || 0;
+        const h = videoEl.videoHeight || 0;
+        if (!w || !h) return;
+        imgW = w; imgH = h;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        // Use standard UVs (v=0 at bottom). Flip source rows on upload so image appears upright.
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+        hasFrame = true;
+      }
+
+      function draw(viewW, viewH, mat3) {
+        gl.clearColor(0.92, 0.92, 0.92, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (!hasFrame) return;
+
+        gl.useProgram(prog);
+        gl.bindVertexArray(vao);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(uTex, 0);
+        gl.uniform2f(uView, viewW, viewH);
+        gl.uniformMatrix3fv(uM, false, mat3);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+
+      function updateQuadForImage(w, h) {
+        // model space is image pixels centered at origin
+        const hw = w / 2;
+        const hh = h / 2;
+        // pos(x,y), uv(u,v)
+        const quad = new Float32Array([
+          // Standard UVs: (0,0) bottom-left, (1,1) top-right
+          -hw, -hh,  0, 0,
+           hw, -hh,  1, 0,
+          -hw,  hh,  0, 1,
+          -hw,  hh,  0, 1,
+           hw, -hh,  1, 0,
+           hw,  hh,  1, 1,
+        ]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, quad, gl.DYNAMIC_DRAW);
+      }
+
+      return {
+        gl,
+        resize,
+        updateQuadForImage,
+        setFrameRGBA,
+        setFrameFromVideo,
+        draw,
+        getImageSize: () => ({ w: imgW, h: imgH, hasFrame }),
+      };
+    }
+
+    // -----------------------------
+    // Frame mapping / controls
+    // -----------------------------
+    const config = {
+      cols: 72,
+      rows: 37,
+      stepH: 5,
+      stepV: 5,
+      currentCol: 0,
+      currentRow: 18,
+      invertH: false,
+      invertV: false,
+      order: 'VH',   // VH(row-major) | HV(col-major)
+      snake: 'none', // none | row | col
+      fps: 10,
+      scale: 1.0,
+      rotateDeg: 0,
+      translate: { x: 0, y: 0 },
+      srcW: 0,
+      srcH: 0,
+    };
+
+    function updateUI() {
+      hSlider.max = String(config.cols - 1);
+      vSlider.max = String(config.rows - 1);
+      hSlider.value = String(config.currentCol);
+      vSlider.value = String(config.currentRow);
+      const showH = (config.invertH ? (config.cols - 1 - config.currentCol) : config.currentCol) * config.stepH;
+      const showV = (config.invertV ? (config.rows - 1 - config.currentRow) : config.currentRow) * config.stepV;
+      hVal.textContent = `${showH}°`;
+      vVal.textContent = `${showV}°`;
+    }
+
+    function getFrameIndex(col, row) {
+      let c = (col + config.cols) % config.cols;
+      let r = Math.max(0, Math.min(config.rows - 1, row));
+      if (config.invertH) c = (config.cols - 1 - c);
+      if (config.invertV) r = (config.rows - 1 - r);
+      if (config.order === 'VH') {
+        if (config.snake === 'row' && (r % 2 === 1)) c = (config.cols - 1 - c);
+        return r * config.cols + c;
+      }
+      if (config.snake === 'col' && (c % 2 === 1)) r = (config.rows - 1 - r);
+      return c * config.rows + r;
+    }
+
+    function buildMat3(viewW, viewH, imgW, imgH) {
+      // Fit-to-screen base scale
+      const fit = Math.min(viewW / imgW, viewH / imgH) * 0.95;
+      const s = fit * config.scale;
+      const rad = (config.rotateDeg * Math.PI) / 180;
+      const cos = Math.cos(rad), sin = Math.sin(rad);
+      const tx = viewW / 2 + config.translate.x;
+      const ty = viewH / 2 + config.translate.y;
+      // IMPORTANT: Screen space we feed into the vertex shader uses top-left origin (y down).
+      // Our quad/model coords are y-up. To avoid vertical mirroring (上下反),
+      // embed a Y-flip into the transform: M = R * diag(s, -s).
+      //
+      // This makes model +Y (up) map to screen -Y (up), matching the UI expectation.
+      // 2D affine matrix (3x3) in screen pixels:
+      // [ a c tx ]
+      // [ b d ty ]
+      // [ 0 0 1  ]
+      const a =  cos * s;
+      const b =  sin * s;
+      const c =  sin * s;
+      const d = -cos * s;
+      return new Float32Array([
+        a, b, 0,
+        c, d, 0,
+        tx, ty, 1,
+      ]);
+    }
+
+    // -----------------------------
+    // Decode pipeline (native or WASM)
+    // -----------------------------
+    let renderer = null;
+    let videoUrl = null;
+    let isDragging = false;
+    let dragType = '';
+    let lastMouse = { x: 0, y: 0 };
+    let renderToken = 0;
+    let isPlayingH = false;
+    let playRaf = 0;
+    let lastPlayTs = 0;
+    let playLoopRunning = false;
+    let playPaused = false; // paused due to user scrubbing (drag/slider), but still "playing" state
+    let isPlayingHV = false;
+
+    function sleep(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function stopPlayH() {
+      isPlayingH = false;
+      isPlayingHV = false;
+      playPaused = false;
+      if (playRaf) cancelAnimationFrame(playRaf);
+      playRaf = 0;
+      lastPlayTs = 0;
+      playLoopRunning = false;
+      if (playHBtn) playHBtn.textContent = '▶ 水平旋转';
+      if (playHVBtn) playHVBtn.textContent = '▶ 水平一圈 + 垂直90→180→90';
+    }
+
+    function startPlayH() {
+      if (!playHBtn) return;
+      // Only one autoplay mode at a time
+      isPlayingHV = false;
+      isPlayingH = true;
+      playHBtn.textContent = '⏸ 暂停';
+      if (playHVBtn) playHVBtn.textContent = '▶ 水平一圈 + 垂直90→180→90';
+      if (playLoopRunning) return;
+      playLoopRunning = true;
+
+      // Decode-limited playback: only advance after the previous frame is rendered.
+      // This prevents a backlog when WASM/native seek can't keep up.
+      (async () => {
+        const baseColsPerSec = 6; // 6 cols/sec => 30°/sec at 5° step (target)
+        while (isPlayingH) {
+          if (playPaused) {
+            await sleep(50);
+            continue;
+          }
+          const speed = Math.max(0.25, parseFloat(playSpeedEl?.value || '0.25'));
+          const targetIntervalMs = 1000 / (baseColsPerSec * speed);
+
+          const nextCol = (config.currentCol + 1) % config.cols;
+          const t0 = performance.now();
+          // While playing, use low quality for responsiveness
+          await showAngle(nextCol, config.currentRow, 'low');
+          const decodeMs = performance.now() - t0;
+
+          // Update current col only after render completes
+          config.currentCol = nextCol;
+
+          // If decoding is slower than target, we naturally slow down (no backlog).
+          const sleepMs = Math.max(0, targetIntervalMs - decodeMs);
+          if (sleepMs > 0) await sleep(sleepMs);
+        }
+        playLoopRunning = false;
+      })().catch((e) => {
+        console.error('[playH] loop failed', e);
+        stopPlayH();
+        setError(`播放失败：${e?.message || e}`);
+      });
+    }
+
+    function startPlayHV() {
+      if (!playHVBtn) return;
+      // Only one autoplay mode at a time
+      isPlayingH = false;
+      isPlayingHV = true;
+      if (playHBtn) playHBtn.textContent = '▶ 水平旋转';
+      playHVBtn.textContent = '⏸ 暂停';
+      if (playLoopRunning) return;
+      playLoopRunning = true;
+
+      (async () => {
+        const baseColsPerSec = 6; // target horizontal speed
+        // vertical 90°->180°->90° during one horizontal cycle
+        const vMidRow = Math.round(90 / config.stepV);           // for 5° step => 18
+        const vTopRow = Math.round(180 / config.stepV);          // for 5° step => 36
+        const vAmp = Math.max(0, Math.min(config.rows - 1, vTopRow) - Math.min(config.rows - 1, vMidRow));
+        const startCol = config.currentCol;
+        let stepCount = 0;
+
+        while (isPlayingHV) {
+          if (playPaused) {
+            await sleep(50);
+            continue;
+          }
+
+          const speed = Math.max(0.25, parseFloat(playSpeedEl?.value || '0.25'));
+          const targetIntervalMs = 1000 / (baseColsPerSec * speed);
+
+          // Advance by 1 col each iteration (decode-driven; avoids backlog)
+          stepCount = (stepCount + 1) % config.cols;
+          const col = (startCol + stepCount) % config.cols;
+
+          // Triangle wave over [0..cols-1]: 90 -> 180 -> 90
+          const t = (config.cols <= 1) ? 0 : (stepCount / (config.cols - 1));
+          const tri = (t <= 0.5) ? (t / 0.5) : ((1 - t) / 0.5);
+          const row = Math.max(0, Math.min(config.rows - 1, vMidRow + Math.round(vAmp * tri)));
+
+          const t0 = performance.now();
+          await showAngle(col, row, 'low');
+          const decodeMs = performance.now() - t0;
+
+          // Commit current view
+          config.currentCol = col;
+          config.currentRow = row;
+
+          const sleepMs = Math.max(0, targetIntervalMs - decodeMs);
+          if (sleepMs > 0) await sleep(sleepMs);
+        }
+        playLoopRunning = false;
+      })().catch((e) => {
+        console.error('[playHV] loop failed', e);
+        stopPlayH();
+        setError(`播放失败：${e?.message || e}`);
+      });
+    }
+
+    // FFmpeg.wasm lazy loader (FFmpegWASM API)
+    let ffmpeg = null; // instance of FFmpegWASM.FFmpeg
+    let logBuffer = [];
+    let ffmpegRunQueue = Promise.resolve();
+    const inFlight = new Map(); // key -> promise
+    let wasmReady = false;
+    let wasmInputReady = false;
+
+    // Small in-memory caches to reduce stutter while dragging angles (especially in WASM mode)
+    const frameCache = {
+      low: new Map(),  // key=frameIndex -> {w,h,rgba,bytes,ts}
+      high: new Map(),
+      maxBytesLow: 32 * 1024 * 1024,
+      maxBytesHigh: 24 * 1024 * 1024,
+      bytesLow: 0,
+      bytesHigh: 0,
+    };
+
+    function cacheGet(quality, frameIndex) {
+      const m = (quality === 'low') ? frameCache.low : frameCache.high;
+      const item = m.get(frameIndex);
+      if (!item) return null;
+      item.ts = performance.now();
+      return item;
+    }
+    function cachePut(quality, frameIndex, item) {
+      const isLow = (quality === 'low');
+      const m = isLow ? frameCache.low : frameCache.high;
+      const max = isLow ? frameCache.maxBytesLow : frameCache.maxBytesHigh;
+      let bytes = isLow ? frameCache.bytesLow : frameCache.bytesHigh;
+
+      // overwrite
+      const prev = m.get(frameIndex);
+      if (prev) bytes -= prev.bytes;
+
+      m.set(frameIndex, item);
+      bytes += item.bytes;
+
+      // evict LRU
+      while (bytes > max && m.size > 1) {
+        let oldestK = null;
+        let oldestT = Infinity;
+        for (const [k, v] of m.entries()) {
+          if (v.ts < oldestT) { oldestT = v.ts; oldestK = k; }
+        }
+        if (oldestK === null) break;
+        const old = m.get(oldestK);
+        bytes -= old.bytes;
+        m.delete(oldestK);
+      }
+
+      if (isLow) frameCache.bytesLow = bytes; else frameCache.bytesHigh = bytes;
+    }
+
+    function loadScriptOnce(src) {
+      return new Promise((resolve, reject) => {
+        const existing = document.querySelector(`script[data-src="${src}"]`);
+        if (existing) { resolve(); return; }
+        const s = document.createElement('script');
+        s.dataset.src = src;
+        s.src = src;
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error(`Failed to load ${src}`));
+        document.head.appendChild(s);
+      });
+    }
+
+    async function ensureFfmpeg() {
+      if (ffmpeg) return ffmpeg;
+      // NOTE: place ffmpeg.min.js next to index.html
+      console.log('[ffmpeg] loading ffmpeg.min.js...');
+      await loadScriptOnce('./ffmpeg.min.js');
+      if (!window.FFmpegWASM || !window.FFmpegWASM.FFmpeg) {
+        throw new Error('FFmpegWASM global not found after loading ./ffmpeg.min.js');
+      }
+
+      const coreCandidates = [
+        // Preferred: local core files (put next to index.html)
+        { coreURL: './ffmpeg-core.js', wasmURL: './ffmpeg-core.wasm' },
+        // Fallback: CDN (may be blocked)
+        { coreURL: 'https://unpkg.com/@ffmpeg/core@0.12.1/dist/umd/ffmpeg-core.js' },
+      ];
+
+      let lastErr = null;
+      for (const opt of coreCandidates) {
+        try {
+          console.log('[ffmpeg] creating FFmpegWASM instance...');
+          const inst = new window.FFmpegWASM.FFmpeg();
+          inst.on('log', ({ message }) => { if (message) logBuffer.push(message); });
+          inst.on('progress', ({ progress }) => { /* optional */ });
+
+          console.log('[ffmpeg] loading core...', opt);
+          await inst.load(opt);
+          ffmpeg = inst;
+          wasmReady = true;
+          console.log('[ffmpeg] ready');
+          return ffmpeg;
+        } catch (e) {
+          lastErr = e;
+          console.warn('[ffmpeg] load failed', opt, e);
+        }
+      }
+
+      const hint =
+        `FFmpeg.wasm 加载失败。\n` +
+        `请确认同目录存在以下文件（并用本地服务器打开）：\n` +
+        `- ffmpeg.min.js\n` +
+        `- 814.ffmpeg.js\n` +
+        `- ffmpeg-core.js\n` +
+        `- ffmpeg-core.wasm\n\n` +
+        envInfo();
+
+      throw new Error(`${lastErr?.message || lastErr || 'ffmpeg load failed'}\n\n${hint}`);
+    }
+
+    function parseStreamInfoFromLog(text) {
+      // Example: "... Video: mjpeg ..., 1364x1364 ... 25 fps ..."
+      const sizeMatch = text.match(/,\s*(\d+)x(\d+)[,\s]/);
+      const fpsMatch = text.match(/,\s*([0-9.]+)\s*fps/);
+      const w = sizeMatch ? parseInt(sizeMatch[1], 10) : 0;
+      const h = sizeMatch ? parseInt(sizeMatch[2], 10) : 0;
+      const fps = fpsMatch ? parseFloat(fpsMatch[1]) : 0;
+      return { w, h, fps: fps || 0 };
+    }
+
+    async function probeWithFfmpeg() {
+      const ff = await ensureFfmpeg();
+      logBuffer = [];
+      try {
+        // demux-only to print stream info (still prints size/fps)
+        await ff.exec(['-hide_banner', '-i', 'input.mp4', '-map', '0:v:0', '-c', 'copy', '-f', 'null', '-']);
+      } catch (_) {}
+      const log = logBuffer.join('\n');
+      return parseStreamInfoFromLog(log);
+    }
+
+    async function decodeFrameRGBA(frameIndex, quality) {
+      if (!wasmReady || !wasmInputReady) {
+        throw new Error('WASM not ready: input.mp4 is not loaded yet. 请先加载视频并等待 FFmpeg 就绪。');
+      }
+      const key = `${frameIndex}_${quality}`;
+      if (inFlight.has(key)) return await inFlight.get(key);
+
+      const cached = cacheGet(quality, frameIndex);
+      if (cached) return { w: cached.w, h: cached.h, rgba: cached.rgba };
+
+      const p = (async () => {
+        const ff = await ensureFfmpeg();
+
+        // Decide output size
+        let outW = config.srcW || 0;
+        let outH = config.srcH || 0;
+        if (!outW || !outH) {
+          // fallback
+          outW = 1024; outH = 1024;
+        }
+        if (quality === 'low') {
+          // Keep aspect; clamp longer side to ~512
+          const maxSide = 512;
+          const scale = maxSide / Math.max(outW, outH);
+          outW = Math.max(64, Math.round(outW * scale));
+          outH = Math.max(64, Math.round(outH * scale));
+          // align to even for some codecs
+          outW = outW & ~1;
+          outH = outH & ~1;
+        }
+
+        const t = frameIndex / config.fps;
+        const outName = `frame_${frameIndex}_${quality}.raw`;
+
+        const run = async () => {
+          try {
+            // Use raw RGBA to avoid PNG decode overhead
+            await ff.exec([
+              '-hide_banner',
+              '-ss', t.toFixed(6),
+              // put -ss before -i to reduce decode work in wasm
+              '-i', 'input.mp4',
+              '-vframes', '1',
+              '-vf', `scale=${outW}:${outH}`,
+              '-pix_fmt', 'rgba',
+              '-an', '-sn',
+              '-f', 'rawvideo',
+              outName
+            ]);
+          } catch (e) {
+            const tail = logBuffer.slice(-60).join('\n');
+            throw new Error(`ffmpeg frame decode failed: ${e?.message || e}\n${tail}`);
+          }
+          const data = await ff.readFile(outName);
+          try { await ff.deleteFile(outName); } catch (_) {}
+          const res = { w: outW, h: outH, rgba: data };
+          cachePut(quality, frameIndex, { w: outW, h: outH, rgba: data, bytes: data.byteLength, ts: performance.now() });
+          return res;
+        };
+
+        // serialize all ffmpeg runs
+        const next = ffmpegRunQueue.then(run, run);
+        ffmpegRunQueue = next.then(() => {}, () => {});
+        return await next;
+      })();
+
+      inFlight.set(key, p);
+      try { return await p; }
+      finally { inFlight.delete(key); }
+    }
+
+    // -----------------------------
+    // Rendering / interaction loop
+    // -----------------------------
+    function redraw() {
+      const viewW = window.innerWidth;
+      const viewH = window.innerHeight;
+      const { w, h, hasFrame } = renderer.getImageSize();
+      if (!hasFrame || !w || !h) {
+        renderer.draw(viewW, viewH, new Float32Array([1,0,0, 0,1,0, 0,0,1]));
+        return;
+      }
+      const m = buildMat3(viewW, viewH, w, h);
+      renderer.draw(viewW, viewH, m);
+    }
+
+    let scheduled = false;
+    let pendingCol = config.currentCol;
+    let pendingRow = config.currentRow;
+    function scheduleAngle(col, row) {
+      pendingCol = col;
+      pendingRow = row;
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(async () => {
+        scheduled = false;
+        const q = (isDragging || isPlayingH || isPlayingHV) ? 'low' : 'high';
+        await showAngle(pendingCol, pendingRow, q);
+      });
+    }
+
+    async function seekVideoTo(timeSec) {
+      try { video.pause(); } catch (_) {}
+      video.currentTime = Math.max(0, timeSec);
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('seek timeout')), 8000);
+        const ok = () => { cleanup(); resolve(); };
+        const err = () => { cleanup(); reject(new Error('video error')); };
+        function cleanup() {
+          clearTimeout(t);
+          video.removeEventListener('seeked', ok);
+          video.removeEventListener('error', err);
+        }
+        video.addEventListener('seeked', ok, { once: true });
+        video.addEventListener('error', err, { once: true });
+      });
+    }
+
+    async function showAngle(col, row, quality) {
+      const token = ++renderToken;
+      config.currentCol = (col + config.cols) % config.cols;
+      config.currentRow = Math.max(0, Math.min(config.rows - 1, row));
+      updateUI();
+      const frameIndex = getFrameIndex(config.currentCol, config.currentRow);
+
+      const mode = String(decodeModeEl.value || 'auto');
+      const useWasm = ((mode === 'wasm') || (mode === 'auto' && !canNative)) && wasmReady && wasmInputReady;
+      const useNative = (mode === 'native') || (mode === 'auto' && canNative);
+
+      try {
+        if (useNative) {
+          await seekVideoTo(frameIndex / config.fps);
+          if (token !== renderToken) return;
+          renderer.updateQuadForImage(video.videoWidth || config.srcW || 1, video.videoHeight || config.srcH || 1);
+          renderer.setFrameFromVideo(video);
+          redraw();
+          setStatus(`已渲染（浏览器）h=${hVal.textContent} v=${vVal.textContent}`, 'ok');
+          return;
+        }
+
+        if (useWasm) {
+          const q = (quality === 'low') ? 'low' : 'high';
+          const decoded = await decodeFrameRGBA(frameIndex, q);
+          if (token !== renderToken) return;
+          renderer.updateQuadForImage(decoded.w, decoded.h);
+          renderer.setFrameRGBA(decoded.w, decoded.h, decoded.rgba);
+          redraw();
+          setStatus(`已渲染（WASM/${q}）h=${hVal.textContent} v=${vVal.textContent}`, 'ok');
+          return;
+        }
+        if (mode === 'wasm' || (mode === 'auto' && !canNative)) {
+          throw new Error('WASM 未就绪：请先加载视频并等待 “FFmpeg 就绪 …” 出现后再拖动/切换角度。');
+        }
+      } catch (e) {
+        setError(e?.message || String(e));
+      }
+    }
+
+    // -----------------------------
+    // Native decode detection
+    // -----------------------------
+    let canNative = false;
+    async function tryNative(file) {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      videoUrl = URL.createObjectURL(file);
+      video.src = videoUrl;
+      video.load();
+      try {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('metadata timeout')), 3000);
+          video.onloadedmetadata = () => { clearTimeout(t); resolve(); };
+          video.onerror = () => { clearTimeout(t); reject(new Error('video metadata error')); };
+        });
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('canplay timeout')), 5000);
+          const ok = () => { cleanup(); resolve(); };
+          const err = () => { cleanup(); reject(new Error('canplay error')); };
+          function cleanup() {
+            clearTimeout(t);
+            video.removeEventListener('canplay', ok);
+            video.removeEventListener('error', err);
+          }
+          video.addEventListener('canplay', ok, { once: true });
+          video.addEventListener('error', err, { once: true });
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // -----------------------------
+    // Event bindings
+    // -----------------------------
+    function bind() {
+      window.addEventListener('resize', () => {
+        renderer.resize();
+        redraw();
+      });
+
+      if (playHBtn) {
+        playHBtn.addEventListener('click', async () => {
+          // Require a loaded source for meaningful playback
+          const mode = String(decodeModeEl.value || 'auto');
+          const canUseWasm = (mode === 'wasm') || (mode === 'auto' && !canNative);
+          if (canUseWasm && (!wasmReady || !wasmInputReady)) {
+            setError('WASM 未就绪：请先加载视频并等待 “FFmpeg 就绪 …” 后再播放。');
+            return;
+          }
+
+          if (isPlayingH) {
+            stopPlayH();
+            // refine one high-quality frame after stopping
+            await showAngle(config.currentCol, config.currentRow, 'high');
+          } else {
+            startPlayH();
+          }
+        });
+      }
+
+      if (playHVBtn) {
+        playHVBtn.addEventListener('click', async () => {
+          const mode = String(decodeModeEl.value || 'auto');
+          const canUseWasm = (mode === 'wasm') || (mode === 'auto' && !canNative);
+          if (canUseWasm && (!wasmReady || !wasmInputReady)) {
+            setError('WASM 未就绪：请先加载视频并等待 “FFmpeg 就绪 …” 后再播放。');
+            return;
+          }
+
+          if (isPlayingHV) {
+            stopPlayH();
+            await showAngle(config.currentCol, config.currentRow, 'high');
+          } else {
+            startPlayHV();
+          }
+        });
+      }
+
+      canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+      canvas.addEventListener('mousedown', (e) => {
+        isDragging = true;
+        lastMouse = { x: e.clientX, y: e.clientY };
+        dragType = e.button === 0 ? 'left' : (e.button === 2 ? 'right' : '');
+        // If autoplay is running, temporarily pause during scrubbing (resume on mouseup).
+        if ((isPlayingH || isPlayingHV) && dragType === 'left') playPaused = true;
+      });
+
+      canvas.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        const dx = e.clientX - lastMouse.x;
+        const dy = e.clientY - lastMouse.y;
+        if (dragType === 'left') {
+          const colStep = dx > 0 ? 1 : -1;
+          const rowStep = dy > 0 ? 1 : -1;
+          if (Math.abs(dx) > 3) { config.currentCol += colStep; lastMouse.x = e.clientX; }
+          if (Math.abs(dy) > 3) { config.currentRow += rowStep; lastMouse.y = e.clientY; }
+          scheduleAngle(config.currentCol, config.currentRow);
+        } else if (dragType === 'right') {
+          config.translate.x += dx;
+          config.translate.y += dy;
+          lastMouse = { x: e.clientX, y: e.clientY };
+          redraw();
+        }
+      });
+
+      function endDrag() {
+        const wasAngle = (dragType === 'left');
+        isDragging = false;
+        dragType = '';
+        // Resume autoplay after scrubbing
+        if (isPlayingH || isPlayingHV) playPaused = false;
+
+        // Only refine with high quality if not in autoplay (avoid stalling playback)
+        if (wasAngle && !(isPlayingH || isPlayingHV)) {
+          showAngle(config.currentCol, config.currentRow, 'high');
+        }
+      }
+      canvas.addEventListener('mouseup', endDrag);
+      canvas.addEventListener('mouseleave', endDrag);
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        config.scale += e.deltaY > 0 ? -0.05 : 0.05;
+        config.scale = Math.max(0.3, Math.min(3, config.scale));
+        redraw();
+      }, { passive: false });
+
+      hSlider.addEventListener('input', () => {
+        if (isPlayingH || isPlayingHV) playPaused = true;
+        scheduleAngle(parseInt(hSlider.value, 10), config.currentRow);
+        if (isPlayingH || isPlayingHV) setTimeout(() => { playPaused = false; }, 120);
+      });
+      vSlider.addEventListener('input', () => {
+        if (isPlayingH || isPlayingHV) playPaused = true;
+        scheduleAngle(config.currentCol, parseInt(vSlider.value, 10));
+        if (isPlayingH || isPlayingHV) setTimeout(() => { playPaused = false; }, 120);
+      });
+
+      invertHEl.addEventListener('change', () => { config.invertH = !!invertHEl.checked; scheduleAngle(config.currentCol, config.currentRow); });
+      invertVEl.addEventListener('change', () => { config.invertV = !!invertVEl.checked; scheduleAngle(config.currentCol, config.currentRow); });
+      orderModeEl.addEventListener('change', () => {
+        const v = String(orderModeEl.value || 'VH_none');
+        const [order, snake] = v.split('_');
+        config.order = (order === 'HV') ? 'HV' : 'VH';
+        config.snake = (snake === 'row') ? 'row' : (snake === 'col' ? 'col' : 'none');
+        scheduleAngle(config.currentCol, config.currentRow);
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.code === 'Space') {
+          config.scale = 1.0;
+          config.rotateDeg = 0;
+          config.translate = { x: 0, y: 0 };
+          config.currentCol = 0;
+          config.currentRow = Math.floor(config.rows / 2);
+          updateUI();
+          showAngle(config.currentCol, config.currentRow, 'high');
+        }
+        if (e.code === 'KeyR') {
+          config.rotateDeg += 15;
+          redraw(); // WebGL only
+        }
+      });
+
+      // ensure selecting same file triggers change
+      fileInput.addEventListener('click', () => { fileInput.value = ''; });
+
+      async function handleFile(file) {
+        if (!file) return;
+        setStatus(`已选择：${file.name}\n${envInfo()}`);
+        console.log('[file] selected', file.name, file.size);
+
+        // Try native first if allowed by mode
+        canNative = await tryNative(file);
+
+        const mode = String(decodeModeEl.value || 'auto');
+        if (mode === 'native' && !canNative) {
+          setError('浏览器无法解码该视频（HEVC）。请安装 HEVC 扩展或改用 WASM/H.264。');
+          return;
+        }
+
+        // WASM path: write input.mp4 + probe stream info
+        if (mode === 'wasm' || (mode === 'auto' && !canNative)) {
+          try {
+            setStatus('初始化 FFmpeg.wasm…（首次较慢）');
+            const ff = await ensureFfmpeg();
+            console.log('[ffmpeg] FS write input.mp4');
+            wasmInputReady = false;
+            // reset FS entry if exists
+            try { await ff.deleteFile('input.mp4'); } catch (_) {}
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            await ff.writeFile('input.mp4', bytes);
+            wasmInputReady = true;
+            const info = await probeWithFfmpeg();
+            if (info.w && info.h) { config.srcW = info.w; config.srcH = info.h; }
+            if (info.fps && info.fps > 0) config.fps = info.fps;
+            setStatus(`FFmpeg 就绪（src=${config.srcW}x${config.srcH}, fps=${config.fps}）`, 'ok');
+          } catch (err) {
+            console.error('[ffmpeg] init failed', err);
+            wasmInputReady = false;
+            setError(`FFmpeg.wasm 初始化失败：${err?.message || err}\n提示：请用本地服务器打开，且确保 ./ffmpeg.min.js 存在。`);
+            return;
+          }
+        } else {
+          // native info
+          config.srcW = video.videoWidth || config.srcW;
+          config.srcH = video.videoHeight || config.srcH;
+          setStatus(`浏览器解码就绪（src=${config.srcW}x${config.srcH}, fps=${config.fps}）`, 'ok');
+        }
+
+        updateUI();
+        await showAngle(config.currentCol, config.currentRow, 'high');
+      }
+
+      fileInput.addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        await handleFile(file);
+      });
+
+      if (loadSampleBtn) {
+        loadSampleBtn.addEventListener('click', async () => {
+          try {
+            setStatus('正在下载示例视频…');
+            const resp = await fetch('./output_h265_anim_source.mp4', { cache: 'no-store' });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const blob = await resp.blob();
+            const file = new File([blob], 'output_h265_anim_source.mp4', { type: 'video/mp4' });
+            await handleFile(file);
+          } catch (e) {
+            setError(`加载示例失败：${e?.message || e}`);
+          }
+        });
+      }
+    }
+
+    // -----------------------------
+    // Boot
+    // -----------------------------
+    (function boot() {
+      renderer = createWebGLRenderer(canvas);
+      if (!renderer) {
+        setError('WebGL2 不可用：请换用支持 WebGL2 的浏览器（Chrome/Edge）。');
+        return;
+      }
+      renderer.resize();
+      updateUI();
+      setStatus(`JS 已启动\n${envInfo()}`);
+      bind();
+      redraw();
+    })();
+  </script>
+</body>
+</html>
+
+
